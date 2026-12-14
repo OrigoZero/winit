@@ -101,7 +101,12 @@ atom_manager! {
     _NET_SUPPORTED,
     _NET_SUPPORTING_WM_CHECK,
     _XEMBED,
-    _XSETTINGS_SETTINGS
+    _XSETTINGS_SETTINGS,
+
+    // The labels of tablet tool valuators.
+    ABS_PRESSURE: b"Abs Pressure",
+    ABS_TILT_X: b"Abs Tilt X",
+    ABS_TILT_Y: b"Abs Tilt Y"
 }
 
 impl Index<AtomName> for Atoms {

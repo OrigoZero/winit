@@ -25,12 +25,17 @@ use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::x11_utils::X11Error as LogicalError;
 use x11rb::xcb_ffi::ReplyOrIdError;
 
+use crate::dpi::PhysicalPosition;
 use crate::error::{EventLoopError, OsError as RootOsError};
-use crate::event::{Event, StartCause, WindowEvent};
+use crate::event::{
+    Event, StartCause, TabletToolButtons, TabletToolData, TabletToolKind, TabletToolTilt,
+    WindowEvent,
+};
 use crate::event_loop::{ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents, EventLoopClosed};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::common::xkb::Context;
 use crate::platform_impl::platform::{min_timeout, WindowId};
+use crate::platform_impl::tablet_tool;
 use crate::platform_impl::{
     ActiveEventLoop as PlatformActiveEventLoop, OsError, PlatformCustomCursor,
 };
@@ -978,6 +983,65 @@ pub struct Device {
     // For master devices, this is the paired device (pointer <-> keyboard).
     // For slave devices, this is the master.
     attachment: c_int,
+    /// Set for a slave device whose valuators carry a tablet tool's pressure or tilt.
+    tablet_tool: Option<TabletTool>,
+}
+
+/// A tablet tool: a slave pointer device whose valuators carry pressure or tilt.
+#[derive(Debug)]
+struct TabletTool {
+    kind: TabletToolKind,
+    pressure: Option<TabletAxis>,
+    tilt_x: Option<TabletAxis>,
+    tilt_y: Option<TabletAxis>,
+    buttons: TabletToolButtons,
+    /// The window the tool's samples go to, from its `Entered` to its `Left`.
+    window: Option<xproto::Window>,
+    /// Where the tool's last sample was in that window.
+    position: PhysicalPosition<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TabletAxis {
+    number: c_int,
+    range: tablet_tool::x11::ValuatorRange,
+    value: f64,
+}
+
+impl TabletTool {
+    /// Takes the values of the tool's axes an XInput2 event carries. The other axes keep their
+    /// last values.
+    fn update_axes(&mut self, valuators: &ffi::XIValuatorState) {
+        let mask = unsafe { slice::from_raw_parts(valuators.mask, valuators.mask_len as usize) };
+        let mut value = valuators.values;
+        for number in 0..valuators.mask_len * 8 {
+            if !ffi::XIMaskIsSet(mask, number) {
+                continue;
+            }
+            let current = unsafe { *value };
+            for axis in
+                [&mut self.pressure, &mut self.tilt_x, &mut self.tilt_y].into_iter().flatten()
+            {
+                if axis.number == number {
+                    axis.value = current;
+                }
+            }
+            value = unsafe { value.offset(1) };
+        }
+    }
+
+    fn data(&self) -> TabletToolData {
+        let tilt = |axis: Option<TabletAxis>| {
+            axis.map_or(0, |axis| tablet_tool::x11::tilt(axis.value, axis.range))
+        };
+        TabletToolData {
+            force: self.pressure.map(|axis| tablet_tool::x11::pressure(axis.value, axis.range)),
+            tilt: (self.tilt_x.is_some() || self.tilt_y.is_some())
+                .then(|| TabletToolTilt { x: tilt(self.tilt_x), y: tilt(self.tilt_y) }),
+            buttons: self.buttons,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -994,9 +1058,10 @@ enum ScrollOrientation {
 }
 
 impl Device {
-    fn new(info: &ffi::XIDeviceInfo) -> Self {
+    fn new(info: &ffi::XIDeviceInfo, atoms: &Atoms) -> Self {
         let name = unsafe { CStr::from_ptr(info.name).to_string_lossy() };
         let mut scroll_axes = Vec::new();
+        let tablet_tool = Device::tablet_tool(info, &name, atoms);
 
         if Device::physical_device(info) {
             // Identify scroll axes
@@ -1017,8 +1082,12 @@ impl Device {
             }
         }
 
-        let mut device =
-            Device { _name: name.into_owned(), scroll_axes, attachment: info.attachment };
+        let mut device = Device {
+            _name: name.into_owned(),
+            scroll_axes,
+            attachment: info.attachment,
+            tablet_tool,
+        };
         device.reset_scroll_position(info);
         device
     }
@@ -1037,6 +1106,50 @@ impl Device {
                 }
             }
         }
+    }
+
+    /// A slave pointer whose valuators carry pressure or tilt is a tablet tool. A touchscreen
+    /// with a pressure valuator stays a touchscreen, and absolute X and Y alone (the emulated
+    /// tablets of virtual machines) do not make a tablet tool.
+    fn tablet_tool(info: &ffi::XIDeviceInfo, name: &str, atoms: &Atoms) -> Option<TabletTool> {
+        if info._use != ffi::XISlavePointer && info._use != ffi::XIFloatingSlave {
+            return None;
+        }
+
+        let mut tool = TabletTool {
+            kind: tablet_tool::x11::kind(name),
+            pressure: None,
+            tilt_x: None,
+            tilt_y: None,
+            buttons: TabletToolButtons::empty(),
+            window: None,
+            position: PhysicalPosition::new(0.0, 0.0),
+        };
+        for &class_ptr in Device::classes(info) {
+            let ty = unsafe { (*class_ptr)._type };
+            if ty == ffi::XITouchClass {
+                return None;
+            }
+            if ty != ffi::XIValuatorClass {
+                continue;
+            }
+            let valuator = unsafe { &*(class_ptr as *const ffi::XIValuatorClassInfo) };
+            let label = valuator.label as xproto::Atom;
+            let axis = Some(TabletAxis {
+                number: valuator.number,
+                range: tablet_tool::x11::ValuatorRange { min: valuator.min, max: valuator.max },
+                value: valuator.value,
+            });
+            if label == atoms[ABS_PRESSURE] {
+                tool.pressure = axis;
+            } else if label == atoms[ABS_TILT_X] {
+                tool.tilt_x = axis;
+            } else if label == atoms[ABS_TILT_Y] {
+                tool.tilt_y = axis;
+            }
+        }
+
+        (tool.pressure.is_some() || tool.tilt_x.is_some() || tool.tilt_y.is_some()).then_some(tool)
     }
 
     #[inline]
