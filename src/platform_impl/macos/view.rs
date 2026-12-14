@@ -7,8 +7,9 @@ use objc2::rc::{Retained, WeakId};
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
-    NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+    NSApplication, NSCursor, NSEvent, NSEventButtonMask, NSEventPhase, NSEventSubtype, NSEventType,
+    NSPointingDeviceType, NSResponder, NSTextInputClient, NSTrackingRectTag, NSView,
+    NSViewFrameDidChangeNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSCopying,
@@ -24,13 +25,15 @@ use super::event::{
 };
 use super::window::WinitWindow;
 use super::DEVICE_ID;
-use crate::dpi::{LogicalPosition, LogicalSize};
+use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use crate::event::{
-    DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase,
-    WindowEvent,
+    DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta,
+    TabletToolButton, TabletToolButtons, TabletToolData, TabletToolKind, TabletToolPhase,
+    TabletToolTilt, TouchPhase, WindowEvent,
 };
 use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
 use crate::platform::macos::OptionAsAlt;
+use crate::platform_impl::tablet_tool;
 
 #[derive(Debug)]
 struct CursorState {
@@ -139,6 +142,13 @@ pub struct ViewState {
 
     /// The state of the `Option` as `Alt`.
     option_as_alt: Cell<OptionAsAlt>,
+
+    /// The kind of the tablet tool last in proximity.
+    tablet_tool_kind: Cell<TabletToolKind>,
+    /// Whether a tablet tool's samples have entered the view, from its `Entered` to its `Left`.
+    tablet_tool_entered: Cell<bool>,
+    /// Where the tablet tool's last sample was.
+    tablet_tool_position: Cell<PhysicalPosition<f64>>,
 }
 
 declare_class!(
@@ -581,6 +591,7 @@ declare_class!(
         #[method(mouseDown:)]
         fn mouse_down(&self, event: &NSEvent) {
             trace_scope!("mouseDown:");
+            self.tablet_tool_mouse_event(event, Some(ElementState::Pressed));
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Pressed);
         }
@@ -588,6 +599,7 @@ declare_class!(
         #[method(mouseUp:)]
         fn mouse_up(&self, event: &NSEvent) {
             trace_scope!("mouseUp:");
+            self.tablet_tool_mouse_event(event, Some(ElementState::Released));
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Released);
         }
@@ -595,6 +607,7 @@ declare_class!(
         #[method(rightMouseDown:)]
         fn right_mouse_down(&self, event: &NSEvent) {
             trace_scope!("rightMouseDown:");
+            self.tablet_tool_mouse_event(event, Some(ElementState::Pressed));
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Pressed);
         }
@@ -602,6 +615,7 @@ declare_class!(
         #[method(rightMouseUp:)]
         fn right_mouse_up(&self, event: &NSEvent) {
             trace_scope!("rightMouseUp:");
+            self.tablet_tool_mouse_event(event, Some(ElementState::Released));
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Released);
         }
@@ -609,6 +623,7 @@ declare_class!(
         #[method(otherMouseDown:)]
         fn other_mouse_down(&self, event: &NSEvent) {
             trace_scope!("otherMouseDown:");
+            self.tablet_tool_mouse_event(event, Some(ElementState::Pressed));
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Pressed);
         }
@@ -616,6 +631,7 @@ declare_class!(
         #[method(otherMouseUp:)]
         fn other_mouse_up(&self, event: &NSEvent) {
             trace_scope!("otherMouseUp:");
+            self.tablet_tool_mouse_event(event, Some(ElementState::Released));
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Released);
         }
@@ -624,21 +640,25 @@ declare_class!(
 
         #[method(mouseMoved:)]
         fn mouse_moved(&self, event: &NSEvent) {
+            self.tablet_tool_mouse_event(event, None);
             self.mouse_motion(event);
         }
 
         #[method(mouseDragged:)]
         fn mouse_dragged(&self, event: &NSEvent) {
+            self.tablet_tool_mouse_event(event, None);
             self.mouse_motion(event);
         }
 
         #[method(rightMouseDragged:)]
         fn right_mouse_dragged(&self, event: &NSEvent) {
+            self.tablet_tool_mouse_event(event, None);
             self.mouse_motion(event);
         }
 
         #[method(otherMouseDragged:)]
         fn other_mouse_dragged(&self, event: &NSEvent) {
+            self.tablet_tool_mouse_event(event, None);
             self.mouse_motion(event);
         }
 
@@ -653,6 +673,8 @@ declare_class!(
         #[method(mouseExited:)]
         fn mouse_exited(&self, _event: &NSEvent) {
             trace_scope!("mouseExited:");
+
+            self.tablet_tool_left();
 
             self.queue_event(WindowEvent::CursorLeft {
                 device_id: DEVICE_ID,
@@ -755,6 +777,17 @@ declare_class!(
             });
         }
 
+        #[method(tabletPoint:)]
+        fn tablet_point(&self, event: &NSEvent) {
+            self.tablet_tool_sample(event, TabletToolPhase::Moved);
+        }
+
+        #[method(tabletProximity:)]
+        fn tablet_proximity(&self, event: &NSEvent) {
+            trace_scope!("tabletProximity:");
+            self.tablet_tool_proximity(event);
+        }
+
         #[method(pressureChangeWithEvent:)]
         fn pressure_change_with_event(&self, event: &NSEvent) {
             trace_scope!("pressureChangeWithEvent:");
@@ -807,6 +840,9 @@ impl WinitView {
             accepts_first_mouse,
             _ns_window: WeakId::new(&window.retain()),
             option_as_alt: Cell::new(option_as_alt),
+            tablet_tool_kind: Cell::new(TabletToolKind::Pen),
+            tablet_tool_entered: Cell::new(false),
+            tablet_tool_position: Cell::new(PhysicalPosition::new(0.0, 0.0)),
         });
         let this: Retained<Self> = unsafe { msg_send_id![super(this), init] };
 
@@ -1055,6 +1091,120 @@ impl WinitView {
             device_id: DEVICE_ID,
             state: button_state,
             button,
+        });
+    }
+
+    /// Emits the tablet tool sample a mouse event carries when its subtype says a tablet made it,
+    /// ahead of the mouse events made from it. `button_state` is a button event's state.
+    fn tablet_tool_mouse_event(&self, event: &NSEvent, button_state: Option<ElementState>) {
+        let subtype = unsafe { event.subtype() };
+        if subtype == NSEventSubtype::TabletProximity {
+            self.tablet_tool_proximity(event);
+            return;
+        }
+        if subtype != NSEventSubtype::TabletPoint {
+            return;
+        }
+
+        let is_tip = unsafe { event.r#type() } == NSEventType::LeftMouseDown
+            || unsafe { event.r#type() } == NSEventType::LeftMouseUp;
+        let phase = match button_state {
+            Some(ElementState::Pressed) if is_tip => TabletToolPhase::Down,
+            Some(ElementState::Released) if is_tip => TabletToolPhase::Up,
+            _ => TabletToolPhase::Moved,
+        };
+        self.tablet_tool_sample(event, phase);
+    }
+
+    /// Takes the kind of a tool coming into proximity, and ends the samples of one leaving it.
+    fn tablet_tool_proximity(&self, event: &NSEvent) {
+        if unsafe { event.isEnteringProximity() } {
+            let kind = match unsafe { event.pointingDeviceType() } {
+                NSPointingDeviceType::Eraser => TabletToolKind::Eraser,
+                NSPointingDeviceType::Cursor => TabletToolKind::Mouse,
+                _ => TabletToolKind::Pen,
+            };
+            self.ivars().tablet_tool_kind.set(kind);
+        } else {
+            self.tablet_tool_left();
+        }
+    }
+
+    fn tablet_tool_left(&self) {
+        if self.ivars().tablet_tool_entered.replace(false) {
+            self.queue_event(WindowEvent::TabletTool {
+                device_id: DEVICE_ID,
+                phase: TabletToolPhase::Left,
+                position: self.ivars().tablet_tool_position.get(),
+                kind: self.ivars().tablet_tool_kind.get(),
+                data: TabletToolData::default(),
+            });
+        }
+    }
+
+    /// Emits one tablet tool sample from a tablet point event or a mouse event of subtype tablet
+    /// point.
+    fn tablet_tool_sample(&self, event: &NSEvent, phase: TabletToolPhase) {
+        let window_point = unsafe { event.locationInWindow() };
+        let view_point = self.convertPoint_fromView(window_point, None);
+        let frame = self.frame();
+        let mouse_buttons_down = unsafe { NSEvent::pressedMouseButtons() };
+
+        if (view_point.x.is_sign_negative()
+            || view_point.y.is_sign_negative()
+            || view_point.x > frame.size.width
+            || view_point.y > frame.size.height)
+            && mouse_buttons_down == 0
+        {
+            // Outside of the view with no button held, as `mouse_motion`.
+            self.tablet_tool_left();
+            return;
+        }
+
+        let position =
+            LogicalPosition::new(view_point.x, view_point.y).to_physical(self.scale_factor());
+        self.ivars().tablet_tool_position.set(position);
+
+        let tilt = unsafe { event.tilt() };
+        let button_mask = unsafe { event.buttonMask() };
+        // The barrel buttons count as the mouse buttons the driver turns them into.
+        let buttons = TabletToolButtons::empty()
+            .with(TabletToolButton::Contact, button_mask.contains(NSEventButtonMask::PenTip))
+            .with(TabletToolButton::Barrel, mouse_buttons_down & (1 << 1) != 0)
+            .with(TabletToolButton::Other(1), mouse_buttons_down & (1 << 2) != 0);
+        let data = TabletToolData {
+            force: Some(tablet_tool::normalized_force(unsafe { event.pressure() } as f64)),
+            tangential_force: Some(unsafe { event.tangentialPressure() }.clamp(-1.0, 1.0)),
+            // `rotation` is counterclockwise.
+            twist: Some(tablet_tool::twist_degrees(360.0 - unsafe { event.rotation() } as f64)),
+            // `tilt` is -1 to 1 over the hardware's range of about 60 degrees, its y positive
+            // away from the user.
+            tilt: Some(TabletToolTilt {
+                x: tablet_tool::tilt_degrees(tilt.x * 60.0),
+                y: tablet_tool::tilt_degrees(-tilt.y * 60.0),
+            }),
+            angle: None,
+            buttons,
+        };
+        let kind = self.ivars().tablet_tool_kind.get();
+
+        self.update_modifiers(event, false);
+
+        if !self.ivars().tablet_tool_entered.replace(true) {
+            self.queue_event(WindowEvent::TabletTool {
+                device_id: DEVICE_ID,
+                phase: TabletToolPhase::Entered,
+                position,
+                kind,
+                data,
+            });
+        }
+        self.queue_event(WindowEvent::TabletTool {
+            device_id: DEVICE_ID,
+            phase,
+            position,
+            kind,
+            data,
         });
     }
 
