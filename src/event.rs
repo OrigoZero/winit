@@ -406,6 +406,48 @@ pub enum WindowEvent {
     /// [`transform`]: https://developer.mozilla.org/en-US/docs/Web/CSS/transform
     Touch(Touch),
 
+    /// A sample from a tablet tool: a pen, its eraser end, an airbrush, a brush.
+    ///
+    /// A tablet tool keeps driving the mouse cursor: the window receives [`CursorMoved`] and
+    /// [`MouseInput`] for it as it does for a mouse, with tip contact as
+    /// [`MouseButton::Left`]. Each `TabletTool` arrives before the mouse event of the same
+    /// sample, so an application that reads pens takes the pressure and tilt from here and can
+    /// leave the mouse events as they are. Samples are not coalesced: every sample the platform
+    /// reports arrives as its own event.
+    ///
+    /// The sequence for one tool over one window is [`Entered`], then [`Moved`] samples while
+    /// it hovers, [`Down`] when the tip touches the surface, [`Moved`] samples while it draws,
+    /// [`Up`] when the tip lifts, and [`Left`] when it leaves proximity or the window.
+    /// [`Cancelled`] replaces [`Up`] when the system stops tracking the tool.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Windows / X11 / Wayland / macOS / Android / iOS / Web / Orbital:** Unsupported.
+    ///
+    /// [`CursorMoved`]: Self::CursorMoved
+    /// [`CursorEntered`]: Self::CursorEntered
+    /// [`CursorLeft`]: Self::CursorLeft
+    /// [`MouseInput`]: Self::MouseInput
+    /// [`Entered`]: TabletToolPhase::Entered
+    /// [`Left`]: TabletToolPhase::Left
+    /// [`Down`]: TabletToolPhase::Down
+    /// [`Moved`]: TabletToolPhase::Moved
+    /// [`Up`]: TabletToolPhase::Up
+    /// [`Cancelled`]: TabletToolPhase::Cancelled
+    TabletTool {
+        /// The device the tool belongs to.
+        device_id: DeviceId,
+        /// Where in the sequence of the tool's samples this one is.
+        phase: TabletToolPhase,
+        /// (x,y) coords in physical pixels relative to the top-left corner of the window's
+        /// client area, the space [`CursorMoved`](Self::CursorMoved) uses.
+        position: PhysicalPosition<f64>,
+        /// The kind of tool.
+        kind: TabletToolKind,
+        /// How the tool was held and used in this sample.
+        data: TabletToolData,
+    },
+
     /// The window's scale factor has changed.
     ///
     /// The following user actions can cause DPI changes:
@@ -961,6 +1003,338 @@ pub type AxisId = u32;
 /// Identifier for a specific button on some device.
 pub type ButtonId = u32;
 
+/// Where a [`WindowEvent::TabletTool`] sample falls in the sequence of a tool's samples.
+#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum TabletToolPhase {
+    /// The tool came into proximity over the window, or entered the window while in proximity.
+    Entered,
+    /// The tool left proximity or left the window.
+    Left,
+    /// The tip of the tool touched the surface.
+    Down,
+    /// Any other sample: the tool moved while hovering or in contact, or its pressure, tilt,
+    /// twist or buttons changed.
+    Moved,
+    /// The tip of the tool lifted off the surface.
+    Up,
+    /// The system stopped tracking the tool while its tip was down. The tip counts as lifted.
+    Cancelled,
+}
+
+/// The kind of tablet tool.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
+#[non_exhaustive]
+pub enum TabletToolKind {
+    /// A pen, or a stylus whose kind the platform does not tell.
+    #[default]
+    Pen,
+    /// The eraser end of a pen, or a dedicated eraser.
+    Eraser,
+    /// A brush-like tool.
+    Brush,
+    /// A pencil-like tool.
+    Pencil,
+    /// An airbrush-like tool.
+    Airbrush,
+    /// A finger on a tablet that reports it as a tool.
+    Finger,
+    /// A mouse bound to a tablet.
+    Mouse,
+    /// A mouse with a lens bound to a tablet.
+    Lens,
+}
+
+/// How a tablet tool was held and used in one sample.
+///
+/// Every field a platform or a device cannot report is [`None`].
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct TabletToolData {
+    /// The force applied to the tool against the surface.
+    ///
+    /// [`TabletToolData::pressure`] reads it as a value from 0 to 1.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Windows / X11 / Wayland / macOS / Android:** [`Force::Normalized`].
+    pub force: Option<Force>,
+    /// The normalized tangential pressure, also known as barrel pressure, in the range of -1 to
+    /// 1. 0 means no tangential pressure is applied.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Windows / X11 / Android:** Always [`None`].
+    /// - **macOS:** Always [`Some`], 0 for a tool without a slider.
+    pub tangential_force: Option<f32>,
+    /// The clockwise rotation in degrees of the tool around its own major axis, e.g. twisting a
+    /// pen around its length, in the range of 0 to 359.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **X11 / Android:** Always [`None`].
+    /// - **macOS:** Always [`Some`], 0 for a tool that does not report rotation.
+    pub twist: Option<u16>,
+    /// The tilt of the tool as plane angles in degrees.
+    ///
+    /// [`TabletToolData::tilt`] derives it from [`angle`](Self::angle) when only that is set.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **macOS:** Always [`Some`]. AppKit reports tilt from -1 to 1 over the tool's range,
+    ///   read as -60 to 60 degrees, the range of the Wacom pens.
+    pub tilt: Option<TabletToolTilt>,
+    /// The tilt of the tool as altitude and azimuth in radians.
+    ///
+    /// [`TabletToolData::angle`] derives it from [`tilt`](Self::tilt) when only that is set.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Android:** Set from `AXIS_TILT` and `AXIS_ORIENTATION`, as [`tilt`](Self::tilt) is.
+    /// - **Windows / X11 / Wayland / macOS:** Always [`None`]; the platform reports
+    ///   [`tilt`](Self::tilt).
+    pub angle: Option<TabletToolAngle>,
+    /// The buttons of the tool held in this sample, the tip's contact included.
+    pub buttons: TabletToolButtons,
+}
+
+impl TabletToolData {
+    /// Returns the pressure of the tool against the surface in the range of 0 to 1, or [`None`]
+    /// when the device reports none.
+    pub fn pressure(&self) -> Option<f64> {
+        self.force.map(|force| force.normalized().clamp(0.0, 1.0))
+    }
+
+    /// Returns [`TabletToolTilt`] if present or calculates it from [`TabletToolAngle`].
+    pub fn tilt(&self) -> Option<TabletToolTilt> {
+        self.tilt.or_else(|| self.angle.map(TabletToolAngle::tilt))
+    }
+
+    /// Returns [`TabletToolAngle`] if present or calculates it from [`TabletToolTilt`].
+    pub fn angle(&self) -> Option<TabletToolAngle> {
+        self.angle.or_else(|| self.tilt.map(TabletToolTilt::angle))
+    }
+
+    /// Returns whether the tip of the tool touches the surface.
+    pub fn in_contact(&self) -> bool {
+        self.buttons.contains(TabletToolButton::Contact)
+    }
+}
+
+/// The tilt of a tablet tool as plane angles in degrees.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
+pub struct TabletToolTilt {
+    /// The plane angle in degrees between the surface Y-Z plane and the plane containing the tool
+    /// and the surface Y axis. Positive values are to the right. In the range of -90 to 90. 0
+    /// means the tool is perpendicular to the surface and is the default.
+    pub x: i8,
+    /// The plane angle in degrees between the surface X-Z plane and the plane containing the tool
+    /// and the surface X axis. Positive values are towards the user. In the range of -90 to 90.
+    /// 0 means the tool is perpendicular to the surface and is the default.
+    pub y: i8,
+}
+
+impl TabletToolTilt {
+    /// Converts the plane angles to altitude and azimuth.
+    ///
+    /// Follows the conversion of the W3C Pointer Events specification.
+    pub fn angle(self) -> TabletToolAngle {
+        use std::f64::consts::{FRAC_PI_2, PI};
+
+        let x = f64::from(self.x).to_radians();
+        let y = f64::from(self.y).to_radians();
+
+        let mut azimuth = 0.;
+
+        if self.x == 0 {
+            match self.y.cmp(&0) {
+                std::cmp::Ordering::Greater => azimuth = FRAC_PI_2,
+                std::cmp::Ordering::Less => azimuth = 3. * FRAC_PI_2,
+                std::cmp::Ordering::Equal => (),
+            }
+        } else if self.y == 0 {
+            if self.x < 0 {
+                azimuth = PI;
+            }
+        } else if self.x.abs() == 90 || self.y.abs() == 90 {
+            // The azimuth of a tool lying flat on both axes is undefined.
+            azimuth = 0.;
+        } else {
+            azimuth = f64::atan2(y.tan(), x.tan());
+
+            if azimuth < 0. {
+                azimuth += 2. * PI;
+            }
+        }
+
+        let altitude = if self.x.abs() == 90 || self.y.abs() == 90 {
+            0.
+        } else if self.x == 0 {
+            FRAC_PI_2 - y.abs()
+        } else if self.y == 0 {
+            FRAC_PI_2 - x.abs()
+        } else {
+            f64::atan(1. / f64::sqrt(x.tan().powi(2) + y.tan().powi(2)))
+        };
+
+        TabletToolAngle { altitude, azimuth }
+    }
+}
+
+/// The tilt of a tablet tool as altitude and azimuth in radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
+pub struct TabletToolAngle {
+    /// The altitude angle in radians between the tool and the surface X-Y plane. In the range of
+    /// 0, parallel to the surface, to π/2, perpendicular to the surface. π/2 is the default.
+    pub altitude: f64,
+    /// The azimuth angle in radians of the tool's projection on the surface X-Y plane. In the
+    /// range of 0, 3 o'clock, progressively increasing clockwise to 2π. 0 is also the value when
+    /// the tool is perpendicular to the surface (an `altitude` of π/2) and is the default.
+    pub azimuth: f64,
+}
+
+impl Default for TabletToolAngle {
+    fn default() -> Self {
+        Self { altitude: std::f64::consts::FRAC_PI_2, azimuth: 0. }
+    }
+}
+
+impl TabletToolAngle {
+    /// Converts altitude and azimuth to the plane angles.
+    ///
+    /// Follows the conversion of the W3C Pointer Events specification.
+    pub fn tilt(self) -> TabletToolTilt {
+        use std::f64::consts::{FRAC_PI_2, PI};
+
+        let mut x = 0.;
+        let mut y = 0.;
+
+        if self.altitude == 0. {
+            let azimuth = self.azimuth;
+            if azimuth == 0. || azimuth == 2. * PI {
+                x = FRAC_PI_2;
+            } else if azimuth == FRAC_PI_2 {
+                y = FRAC_PI_2;
+            } else if azimuth == PI {
+                x = -FRAC_PI_2;
+            } else if azimuth == 3. * FRAC_PI_2 {
+                y = -FRAC_PI_2;
+            } else if azimuth > 0. && azimuth < FRAC_PI_2 {
+                x = FRAC_PI_2;
+                y = FRAC_PI_2;
+            } else if azimuth > FRAC_PI_2 && azimuth < PI {
+                x = -FRAC_PI_2;
+                y = FRAC_PI_2;
+            } else if azimuth > PI && azimuth < 3. * FRAC_PI_2 {
+                x = -FRAC_PI_2;
+                y = -FRAC_PI_2;
+            } else if azimuth > 3. * FRAC_PI_2 && azimuth < 2. * PI {
+                x = FRAC_PI_2;
+                y = -FRAC_PI_2;
+            }
+        } else {
+            let altitude = self.altitude.tan();
+
+            x = f64::atan(f64::cos(self.azimuth) / altitude);
+            y = f64::atan(f64::sin(self.azimuth) / altitude);
+        }
+
+        TabletToolTilt { x: x.to_degrees().round() as i8, y: y.to_degrees().round() as i8 }
+    }
+}
+
+/// A button of a tablet tool.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
+pub enum TabletToolButton {
+    /// The tip touching the surface.
+    Contact,
+    /// The primary barrel button: the one a pen's side switch presses for a right click.
+    Barrel,
+    /// Any other button, numbered as the W3C Pointer Events `button` property numbers them: 1
+    /// is the secondary barrel button (a middle click), 3 and 4 back and forward.
+    Other(u16),
+}
+
+impl From<TabletToolButton> for MouseButton {
+    fn from(tool: TabletToolButton) -> Self {
+        match tool {
+            TabletToolButton::Contact => MouseButton::Left,
+            TabletToolButton::Barrel => MouseButton::Right,
+            TabletToolButton::Other(1) => MouseButton::Middle,
+            TabletToolButton::Other(3) => MouseButton::Back,
+            TabletToolButton::Other(4) => MouseButton::Forward,
+            TabletToolButton::Other(other) => MouseButton::Other(other),
+        }
+    }
+}
+
+/// The set of [`TabletToolButton`]s held in one sample.
+///
+/// Holds [`TabletToolButton::Contact`], [`TabletToolButton::Barrel`] and
+/// [`TabletToolButton::Other`] up to `Other(29)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
+pub struct TabletToolButtons {
+    bits: u32,
+}
+
+impl TabletToolButtons {
+    /// The set with no button held.
+    pub const fn empty() -> Self {
+        Self { bits: 0 }
+    }
+
+    fn bit(button: TabletToolButton) -> Option<u32> {
+        match button {
+            TabletToolButton::Contact => Some(1),
+            TabletToolButton::Barrel => Some(1 << 1),
+            TabletToolButton::Other(other) if other < 30 => Some(1 << (other + 2)),
+            TabletToolButton::Other(_) => None,
+        }
+    }
+
+    /// Returns whether no button is held.
+    pub fn is_empty(self) -> bool {
+        self.bits == 0
+    }
+
+    /// Returns whether `button` is held.
+    pub fn contains(self, button: TabletToolButton) -> bool {
+        Self::bit(button).is_some_and(|bit| self.bits & bit != 0)
+    }
+
+    /// Marks `button` as held or released.
+    pub fn set(&mut self, button: TabletToolButton, held: bool) {
+        if let Some(bit) = Self::bit(button) {
+            if held {
+                self.bits |= bit;
+            } else {
+                self.bits &= !bit;
+            }
+        }
+    }
+
+    /// Returns the set with `button` marked as held or released.
+    pub fn with(mut self, button: TabletToolButton, held: bool) -> Self {
+        self.set(button, held);
+        self
+    }
+
+    /// Iterates over the held buttons: [`Contact`](TabletToolButton::Contact), then
+    /// [`Barrel`](TabletToolButton::Barrel), then the [`Other`](TabletToolButton::Other)
+    /// buttons in increasing order.
+    pub fn iter(self) -> impl Iterator<Item = TabletToolButton> {
+        (0..32u16).filter(move |index| self.bits & (1 << index) != 0).map(|index| match index {
+            0 => TabletToolButton::Contact,
+            1 => TabletToolButton::Barrel,
+            other => TabletToolButton::Other(other - 2),
+        })
+    }
+}
+
 /// Describes the input state of a key.
 #[derive(Debug, Hash, PartialEq, Eq, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -1142,6 +1516,19 @@ mod tests {
                     id: 0,
                     force: Some(event::Force::Normalized(0.0)),
                 }));
+                with_window_event(TabletTool {
+                    device_id: did,
+                    phase: event::TabletToolPhase::Down,
+                    position: (0.0, 0.0).into(),
+                    kind: event::TabletToolKind::Pen,
+                    data: event::TabletToolData {
+                        force: Some(event::Force::Normalized(0.5)),
+                        tilt: Some(event::TabletToolTilt { x: 10, y: -20 }),
+                        buttons: event::TabletToolButtons::empty()
+                            .with(event::TabletToolButton::Contact, true),
+                        ..Default::default()
+                    },
+                });
                 with_window_event(ThemeChanged(crate::window::Theme::Light));
                 with_window_event(Occluded(true));
             }
@@ -1202,6 +1589,138 @@ mod tests {
             altitude_angle: Some(std::f64::consts::PI / 2.0),
         };
         assert_eq!(force3.normalized(), 2.0);
+    }
+
+    #[test]
+    fn test_tilt_angle_conversions() {
+        use std::f64::consts::*;
+
+        use event::{TabletToolAngle, TabletToolTilt};
+
+        // The cases of the web platform tests for the Pointer Events conversion.
+        const TILT_TO_ANGLE: &[(TabletToolTilt, TabletToolAngle)] = &[
+            (TabletToolTilt { x: 0, y: 0 }, TabletToolAngle { altitude: FRAC_PI_2, azimuth: 0. }),
+            (TabletToolTilt { x: 0, y: 90 }, TabletToolAngle { altitude: 0., azimuth: FRAC_PI_2 }),
+            (
+                TabletToolTilt { x: 0, y: -90 },
+                TabletToolAngle { altitude: 0., azimuth: 3. * FRAC_PI_2 },
+            ),
+            (TabletToolTilt { x: 90, y: 0 }, TabletToolAngle { altitude: 0., azimuth: 0. }),
+            (TabletToolTilt { x: 90, y: 90 }, TabletToolAngle { altitude: 0., azimuth: 0. }),
+            (TabletToolTilt { x: 90, y: -90 }, TabletToolAngle { altitude: 0., azimuth: 0. }),
+            (TabletToolTilt { x: -90, y: 0 }, TabletToolAngle { altitude: 0., azimuth: PI }),
+            (TabletToolTilt { x: -90, y: 90 }, TabletToolAngle { altitude: 0., azimuth: 0. }),
+            (TabletToolTilt { x: -90, y: -90 }, TabletToolAngle { altitude: 0., azimuth: 0. }),
+            (
+                TabletToolTilt { x: 0, y: 45 },
+                TabletToolAngle { altitude: FRAC_PI_4, azimuth: FRAC_PI_2 },
+            ),
+            (
+                TabletToolTilt { x: 0, y: -45 },
+                TabletToolAngle { altitude: FRAC_PI_4, azimuth: 3. * FRAC_PI_2 },
+            ),
+            (TabletToolTilt { x: 45, y: 0 }, TabletToolAngle { altitude: FRAC_PI_4, azimuth: 0. }),
+            (TabletToolTilt { x: -45, y: 0 }, TabletToolAngle { altitude: FRAC_PI_4, azimuth: PI }),
+        ];
+
+        for (tilt, angle) in TILT_TO_ANGLE {
+            assert_eq!(tilt.angle(), *angle, "{tilt:?}");
+        }
+
+        const ANGLE_TO_TILT: &[(TabletToolAngle, TabletToolTilt)] = &[
+            (TabletToolAngle { altitude: 0., azimuth: 0. }, TabletToolTilt { x: 90, y: 0 }),
+            (TabletToolAngle { altitude: FRAC_PI_4, azimuth: 0. }, TabletToolTilt { x: 45, y: 0 }),
+            (TabletToolAngle { altitude: FRAC_PI_2, azimuth: 0. }, TabletToolTilt { x: 0, y: 0 }),
+            (TabletToolAngle { altitude: 0., azimuth: FRAC_PI_2 }, TabletToolTilt { x: 0, y: 90 }),
+            (
+                TabletToolAngle { altitude: FRAC_PI_4, azimuth: FRAC_PI_2 },
+                TabletToolTilt { x: 0, y: 45 },
+            ),
+            (TabletToolAngle { altitude: 0., azimuth: PI }, TabletToolTilt { x: -90, y: 0 }),
+            (TabletToolAngle { altitude: FRAC_PI_4, azimuth: PI }, TabletToolTilt { x: -45, y: 0 }),
+            (
+                TabletToolAngle { altitude: 0., azimuth: 3. * FRAC_PI_2 },
+                TabletToolTilt { x: 0, y: -90 },
+            ),
+            (
+                TabletToolAngle { altitude: FRAC_PI_4, azimuth: 3. * FRAC_PI_2 },
+                TabletToolTilt { x: 0, y: -45 },
+            ),
+        ];
+
+        for (angle, tilt) in ANGLE_TO_TILT {
+            assert_eq!(angle.tilt(), *tilt, "{angle:?}");
+        }
+    }
+
+    #[test]
+    fn test_tablet_tool_data_defaults_and_derivations() {
+        use std::f64::consts::FRAC_PI_2;
+
+        use event::{Force, TabletToolAngle, TabletToolData, TabletToolTilt};
+
+        assert_eq!(
+            TabletToolAngle::default(),
+            TabletToolAngle { altitude: FRAC_PI_2, azimuth: 0. }
+        );
+
+        let data = TabletToolData::default();
+        assert_eq!(data.pressure(), None);
+        assert_eq!(data.tilt(), None);
+        assert_eq!(data.angle(), None);
+        assert!(!data.in_contact());
+
+        let data = TabletToolData {
+            force: Some(Force::Normalized(1.25)),
+            tilt: Some(TabletToolTilt { x: 45, y: 0 }),
+            ..Default::default()
+        };
+        assert_eq!(data.pressure(), Some(1.0));
+        assert_eq!(data.angle(), Some(TabletToolTilt { x: 45, y: 0 }.angle()));
+
+        let data = TabletToolData {
+            force: Some(Force::Normalized(-0.5)),
+            angle: Some(TabletToolAngle { altitude: FRAC_PI_2, azimuth: 0. }),
+            ..Default::default()
+        };
+        assert_eq!(data.pressure(), Some(0.0));
+        assert_eq!(data.tilt(), Some(TabletToolTilt { x: 0, y: 0 }));
+    }
+
+    #[test]
+    fn test_tablet_tool_buttons() {
+        use event::{MouseButton, TabletToolButton, TabletToolButtons};
+
+        let mut buttons = TabletToolButtons::empty();
+        assert!(buttons.is_empty());
+        buttons.set(TabletToolButton::Contact, true);
+        buttons.set(TabletToolButton::Other(1), true);
+        buttons.set(TabletToolButton::Other(29), true);
+        // Past the set's capacity: not representable, so left out.
+        buttons.set(TabletToolButton::Other(30), true);
+        assert!(buttons.contains(TabletToolButton::Contact));
+        assert!(!buttons.contains(TabletToolButton::Barrel));
+        assert!(!buttons.contains(TabletToolButton::Other(30)));
+        assert_eq!(
+            buttons.iter().collect::<Vec<_>>(),
+            vec![
+                TabletToolButton::Contact,
+                TabletToolButton::Other(1),
+                TabletToolButton::Other(29),
+            ]
+        );
+
+        let buttons =
+            buttons.with(TabletToolButton::Contact, false).with(TabletToolButton::Barrel, true);
+        assert_eq!(
+            buttons.iter().collect::<Vec<_>>(),
+            vec![TabletToolButton::Barrel, TabletToolButton::Other(1), TabletToolButton::Other(29),]
+        );
+
+        assert_eq!(MouseButton::from(TabletToolButton::Contact), MouseButton::Left);
+        assert_eq!(MouseButton::from(TabletToolButton::Barrel), MouseButton::Right);
+        assert_eq!(MouseButton::from(TabletToolButton::Other(1)), MouseButton::Middle);
+        assert_eq!(MouseButton::from(TabletToolButton::Other(5)), MouseButton::Other(5));
     }
 
     #[allow(clippy::clone_on_copy)]
