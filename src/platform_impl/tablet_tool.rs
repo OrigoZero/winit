@@ -3,13 +3,13 @@
 //! Each backend reads its platform's raw values (flags, valuators, axes) and hands them here as
 //! plain numbers, so the conversions are tested on every host.
 
-#[cfg(any(x11_platform, test))]
+#[cfg(any(x11_platform, wayland_platform, test))]
 use crate::event::Force;
 #[cfg(test)]
 use crate::event::{TabletToolButton, TabletToolTilt};
 
 /// Converts a tilt in degrees to [`TabletToolTilt`]'s whole degrees in the range of -90 to 90.
-#[cfg(any(x11_platform, test))]
+#[cfg(any(x11_platform, wayland_platform, test))]
 pub(crate) fn tilt_degrees(degrees: f64) -> i8 {
     if degrees.is_nan() {
         return 0;
@@ -21,7 +21,7 @@ pub(crate) fn tilt_degrees(degrees: f64) -> i8 {
 /// to 359.
 ///
 /// [`TabletToolData::twist`]: crate::event::TabletToolData::twist
-#[cfg(any(windows_platform, test))]
+#[cfg(any(windows_platform, wayland_platform, test))]
 pub(crate) fn twist_degrees(degrees: f64) -> u16 {
     if !degrees.is_finite() {
         return 0;
@@ -30,7 +30,7 @@ pub(crate) fn twist_degrees(degrees: f64) -> u16 {
 }
 
 /// A pressure already normalized to 0..1 by the platform, clamped to that range.
-#[cfg(any(x11_platform, test))]
+#[cfg(any(x11_platform, wayland_platform, test))]
 pub(crate) fn normalized_force(pressure: f64) -> Force {
     Force::Normalized(if pressure.is_nan() { 0.0 } else { pressure.clamp(0.0, 1.0) })
 }
@@ -190,6 +190,39 @@ pub(crate) mod x11 {
     }
 }
 
+/// Wayland `zwp_tablet_tool_v2` decoding.
+#[cfg(any(wayland_platform, test))]
+pub(crate) mod wayland {
+    use crate::event::{Force, TabletToolButton};
+
+    const BTN_STYLUS: u32 = 0x14b;
+    const BTN_STYLUS2: u32 = 0x14c;
+    const BTN_STYLUS3: u32 = 0x149;
+
+    /// `pressure` is in the range of 0 to 65535.
+    pub(crate) fn pressure(pressure: u32) -> Force {
+        super::normalized_force(f64::from(pressure.min(65535)) / 65535.0)
+    }
+
+    /// `slider` is in the range of -65535 to 65535.
+    pub(crate) fn tangential_force(slider: i32) -> f32 {
+        (slider.clamp(-65535, 65535) as f32) / 65535.0
+    }
+
+    /// The tool button a Linux input event code stands for.
+    ///
+    /// The lower barrel button (`BTN_STYLUS`) is a middle click and the upper one
+    /// (`BTN_STYLUS2`) a right click, as on X11.
+    pub(crate) fn button(code: u32) -> TabletToolButton {
+        match code {
+            BTN_STYLUS => TabletToolButton::Other(1),
+            BTN_STYLUS2 => TabletToolButton::Barrel,
+            BTN_STYLUS3 => TabletToolButton::Other(5),
+            other => TabletToolButton::Other(other.min(u16::MAX as u32) as u16),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +335,21 @@ mod tests {
         assert_eq!(kind("Wacom Intuos Pro M Pen stylus"), TabletToolKind::Pen);
         assert_eq!(kind("Wacom Intuos Pro M Pen eraser"), TabletToolKind::Eraser);
         assert_eq!(kind("Wacom One Pen Eraser (0x80d0c0f1)"), TabletToolKind::Eraser);
+    }
+
+    #[test]
+    fn wayland_axes() {
+        use super::wayland::*;
+
+        assert_eq!(pressure(0), Force::Normalized(0.0));
+        assert_eq!(pressure(65535), Force::Normalized(1.0));
+        assert_eq!(tangential_force(-65535), -1.0);
+        assert_eq!(tangential_force(65535 * 2), 1.0);
+        assert_eq!(tangential_force(0), 0.0);
+
+        assert_eq!(button(0x14b), TabletToolButton::Other(1));
+        assert_eq!(button(0x14c), TabletToolButton::Barrel);
+        assert_eq!(button(0x149), TabletToolButton::Other(5));
+        assert_eq!(button(0x110), TabletToolButton::Other(0x110));
     }
 }

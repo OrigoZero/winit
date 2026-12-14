@@ -429,7 +429,12 @@ pub enum WindowEvent {
     ///   carry pressure or tilt. XInput2 reports no proximity: [`Entered`] arrives with the first
     ///   sample of a tool over the window, and [`Left`] when the pointer leaves the window or a
     ///   device other than the tool moves it.
-    /// - **Wayland / macOS / Android / iOS / Web / Orbital:** Unsupported.
+    /// - **Wayland:** Read from `zwp_tablet_tool_v2`. A compositor stops emulating the pointer
+    ///   for a tool once a client binds the tablet seat, so winit emits the [`CursorEntered`],
+    ///   [`CursorMoved`], [`MouseInput`] and [`CursorLeft`] events for the tool itself, leaving
+    ///   out [`CursorEntered`] and [`CursorLeft`] while the seat's pointer is over the window.
+    ///   The tool shows the window's cursor icon, a custom cursor showing as the default icon.
+    /// - **macOS / Android / iOS / Web / Orbital:** Unsupported.
     ///
     /// [`CursorMoved`]: Self::CursorMoved
     /// [`CursorEntered`]: Self::CursorEntered

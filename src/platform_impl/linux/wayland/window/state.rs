@@ -651,6 +651,18 @@ impl WindowState {
         false
     }
 
+    /// The cursor a tablet tool shows over the window: `None` while the cursor is hidden. A
+    /// custom cursor shows as [`CursorIcon::Default`] for a tool, whose cursor is set by shape.
+    pub fn tablet_tool_cursor(&self) -> Option<CursorIcon> {
+        if !self.cursor_visible {
+            return None;
+        }
+        match &self.selected_cursor {
+            SelectedCursor::Named(icon) => Some(*icon),
+            SelectedCursor::Custom(_) => Some(CursorIcon::Default),
+        }
+    }
+
     /// Reload the cursor style on the given window.
     pub fn reload_cursor_style(&mut self) {
         if self.cursor_visible {
