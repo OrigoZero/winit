@@ -436,7 +436,10 @@ pub enum WindowEvent {
     ///   The tool shows the window's cursor icon, a custom cursor showing as the default icon.
     /// - **macOS:** Read from mouse events whose subtype is a tablet point, from tablet point
     ///   events, and from tablet proximity events.
-    /// - **Android / iOS / Web / Orbital:** Unsupported.
+    /// - **Android:** Read from motion events whose pointer tool type is a stylus or an eraser.
+    ///   The same pointers keep arriving as [`Touch`](Self::Touch) events while they touch the
+    ///   screen; hover samples arrive only as `TabletTool`.
+    /// - **iOS / Web / Orbital:** Unsupported.
     ///
     /// [`CursorMoved`]: Self::CursorMoved
     /// [`CursorEntered`]: Self::CursorEntered
