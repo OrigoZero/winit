@@ -35,7 +35,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::Input::Pointer::{
-    POINTER_FLAG_DOWN, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+    POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_SECONDBUTTON,
+    POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO,
 };
 use windows_sys::Win32::UI::Input::Touch::{
     CloseTouchInputHandle, GetTouchInputInfo, TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE, TOUCHEVENTF_UP,
@@ -47,16 +48,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
     RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage,
     CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
-    MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, PT_PEN,
-    PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE,
-    SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
-    WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
-    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP,
+    MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PEN_FLAG_BARREL,
+    PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION, PEN_MASK_TILT_X,
+    PEN_MASK_TILT_Y, PM_REMOVE, PT_PEN, PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL,
+    SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    WHEEL_DELTA, WINDOWPOS, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT,
+    WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP,
     WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
     WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED,
     WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
@@ -66,7 +69,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::error::EventLoopError;
 use crate::event::{
-    DeviceEvent, Event, Force, Ime, InnerSizeWriter, RawKeyEvent, Touch, TouchPhase, WindowEvent,
+    DeviceEvent, Event, Force, Ime, InnerSizeWriter, RawKeyEvent, TabletToolPhase, Touch,
+    TouchPhase, WindowEvent,
 };
 use crate::event_loop::{ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents, EventLoopClosed};
 use crate::keyboard::ModifiersState;
@@ -86,6 +90,7 @@ use crate::platform_impl::platform::window_state::{
 use crate::platform_impl::platform::{
     raw_input, util, wrap_device_id, Fullscreen, WindowId, DEVICE_ID,
 };
+use crate::platform_impl::tablet_tool;
 use crate::window::{
     CustomCursor as RootCustomCursor, CustomCursorSource, Theme, WindowId as RootWindowId,
 };
@@ -998,6 +1003,161 @@ unsafe fn release_mouse(mut window_state: MutexGuard<'_, WindowState>) {
         drop(window_state);
         unsafe { ReleaseCapture() };
     }
+}
+
+// The tablet tool decoding reads the Win32 constants by value.
+const _: () = {
+    use tablet_tool::windows as tw;
+    assert!(tw::POINTER_FLAG_INCONTACT == POINTER_FLAG_INCONTACT);
+    assert!(tw::POINTER_FLAG_SECONDBUTTON == POINTER_FLAG_SECONDBUTTON);
+    assert!(tw::POINTER_FLAG_CANCELED == POINTER_FLAG_CANCELED);
+    assert!(tw::POINTER_FLAG_DOWN == POINTER_FLAG_DOWN);
+    assert!(tw::POINTER_FLAG_UP == POINTER_FLAG_UP);
+    assert!(tw::PEN_FLAG_BARREL == PEN_FLAG_BARREL);
+    assert!(tw::PEN_FLAG_INVERTED == PEN_FLAG_INVERTED);
+    assert!(tw::PEN_FLAG_ERASER == PEN_FLAG_ERASER);
+    assert!(tw::PEN_MASK_PRESSURE == PEN_MASK_PRESSURE);
+    assert!(tw::PEN_MASK_ROTATION == PEN_MASK_ROTATION);
+    assert!(tw::PEN_MASK_TILT_X == PEN_MASK_TILT_X);
+    assert!(tw::PEN_MASK_TILT_Y == PEN_MASK_TILT_Y);
+};
+
+/// The position of a pointer frame in the window's client area, in physical pixels.
+///
+/// `ptHimetricLocation` carries the position at the digitizer's resolution, finer than a pixel;
+/// `ptPixelLocation` is the fallback when the device's rects are unavailable.
+unsafe fn pointer_client_position(
+    window: HWND,
+    pointer_info: &POINTER_INFO,
+) -> Option<PhysicalPosition<f64>> {
+    let mut device_rect = mem::MaybeUninit::uninit();
+    let mut display_rect = mem::MaybeUninit::uninit();
+
+    let rects = util::GET_POINTER_DEVICE_RECTS.and_then(|GetPointerDeviceRects| {
+        if unsafe {
+            GetPointerDeviceRects(
+                pointer_info.sourceDevice,
+                device_rect.as_mut_ptr(),
+                display_rect.as_mut_ptr(),
+            )
+        } == false.into()
+        {
+            return None;
+        }
+        Some(unsafe { (device_rect.assume_init(), display_rect.assume_init()) })
+    });
+
+    let (x, y) = match rects {
+        Some((device_rect, display_rect))
+            if device_rect.right != device_rect.left && device_rect.bottom != device_rect.top =>
+        {
+            // For the most precise himetric to pixel conversion we calculate the ratio
+            // between the resolution of the display device (pixel) and
+            // the touch device (himetric).
+            let himetric_to_pixel_ratio_x = (display_rect.right - display_rect.left) as f64
+                / (device_rect.right - device_rect.left) as f64;
+            let himetric_to_pixel_ratio_y = (display_rect.bottom - display_rect.top) as f64
+                / (device_rect.bottom - device_rect.top) as f64;
+
+            // ptHimetricLocation's origin is 0,0 even on multi-monitor setups.
+            // On multi-monitor setups we need to translate the himetric location to the
+            // rect of the display device it's attached to.
+            (
+                display_rect.left as f64
+                    + pointer_info.ptHimetricLocation.x as f64 * himetric_to_pixel_ratio_x,
+                display_rect.top as f64
+                    + pointer_info.ptHimetricLocation.y as f64 * himetric_to_pixel_ratio_y,
+            )
+        },
+        _ => (pointer_info.ptPixelLocation.x as f64, pointer_info.ptPixelLocation.y as f64),
+    };
+
+    let mut location = POINT { x: x.floor() as i32, y: y.floor() as i32 };
+    if unsafe { ScreenToClient(window, &mut location) } == false.into() {
+        return None;
+    }
+
+    Some(PhysicalPosition::new(location.x as f64 + x.fract(), location.y as f64 + y.fract()))
+}
+
+/// The current `POINTER_PEN_INFO` of a pointer, or `None` when it is not a pen.
+unsafe fn pen_pointer_info(pointer_id: u32) -> Option<POINTER_PEN_INFO> {
+    let GetPointerPenInfo = (*util::GET_POINTER_PEN_INFO)?;
+    let mut pen_info = mem::MaybeUninit::uninit();
+    if unsafe { GetPointerPenInfo(pointer_id, pen_info.as_mut_ptr()) } == false.into() {
+        return None;
+    }
+    Some(unsafe { pen_info.assume_init() })
+}
+
+/// Every pen frame a pointer message carries, most recent first, or `None` when the pointer is
+/// not a pen.
+unsafe fn pen_pointer_history(pointer_id: u32) -> Option<Vec<POINTER_PEN_INFO>> {
+    let GetPointerType = (*util::GET_POINTER_TYPE)?;
+    let mut pointer_type = 0;
+    if unsafe { GetPointerType(pointer_id, &mut pointer_type) } == false.into()
+        || pointer_type != PT_PEN
+    {
+        return None;
+    }
+
+    let history = util::GET_POINTER_PEN_INFO_HISTORY.and_then(|GetPointerPenInfoHistory| {
+        let mut entries_count = 0u32;
+        if unsafe { GetPointerPenInfoHistory(pointer_id, &mut entries_count, ptr::null_mut()) }
+            == false.into()
+        {
+            return None;
+        }
+        let mut pen_infos: Vec<POINTER_PEN_INFO> = Vec::with_capacity(entries_count as usize);
+        if unsafe {
+            GetPointerPenInfoHistory(pointer_id, &mut entries_count, pen_infos.as_mut_ptr())
+        } == false.into()
+        {
+            return None;
+        }
+        unsafe { pen_infos.set_len(entries_count.min(pen_infos.capacity() as u32) as usize) };
+        Some(pen_infos)
+    });
+
+    // A pen pointer always gets its samples: the latest frame alone when the history is
+    // unavailable.
+    Some(match history {
+        Some(history) if !history.is_empty() => history,
+        _ => unsafe { pen_pointer_info(pointer_id) }.into_iter().collect(),
+    })
+}
+
+/// Sends one `WindowEvent::TabletTool` for a pen frame.
+unsafe fn send_tablet_tool(
+    userdata: &WindowData,
+    window: HWND,
+    phase: TabletToolPhase,
+    pen_info: &POINTER_PEN_INFO,
+) {
+    let Some(position) = (unsafe { pointer_client_position(window, &pen_info.pointerInfo) }) else {
+        return;
+    };
+
+    let info = tablet_tool::windows::PenInfo {
+        pointer_flags: pen_info.pointerInfo.pointerFlags,
+        pen_flags: pen_info.penFlags,
+        pen_mask: pen_info.penMask,
+        pressure: pen_info.pressure,
+        rotation: pen_info.rotation,
+        tilt_x: pen_info.tiltX,
+        tilt_y: pen_info.tiltY,
+    };
+
+    userdata.send_event(Event::WindowEvent {
+        window_id: RootWindowId(WindowId(window)),
+        event: WindowEvent::TabletTool {
+            device_id: wrap_device_id(pen_info.pointerInfo.sourceDevice as u32),
+            phase,
+            position,
+            kind: tablet_tool::windows::kind(pen_info.penFlags),
+            data: tablet_tool::windows::data(&info),
+        },
+    });
 }
 
 fn normalize_pointer_pressure(pressure: u32) -> Option<Force> {
@@ -1991,17 +2151,50 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::Value(0);
         },
 
+        WM_POINTERENTER | WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED => {
+            let pointer_id = super::loword(wparam as u32) as u32;
+            if let Some(pen_info) = unsafe { pen_pointer_info(pointer_id) } {
+                let phase = match msg {
+                    WM_POINTERENTER => Some(TabletToolPhase::Entered),
+                    WM_POINTERLEAVE => Some(TabletToolPhase::Left),
+                    // Losing capture to another window ends a contact this window will not see
+                    // the end of.
+                    _ if lparam as HWND != window
+                        && util::has_flag(
+                            pen_info.pointerInfo.pointerFlags,
+                            POINTER_FLAG_INCONTACT,
+                        ) =>
+                    {
+                        Some(TabletToolPhase::Cancelled)
+                    },
+                    _ => None,
+                };
+                if let Some(phase) = phase {
+                    unsafe { send_tablet_tool(userdata, window, phase, &pen_info) };
+                }
+            }
+            // `DefWindowProc` keeps its handling of these messages, the mouse's included.
+            result = ProcResult::DefWindowProc(wparam);
+        },
+
         WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
-            if let (
-                Some(GetPointerFrameInfoHistory),
-                Some(SkipPointerFrameMessages),
-                Some(GetPointerDeviceRects),
-            ) = (
-                *util::GET_POINTER_FRAME_INFO_HISTORY,
-                *util::SKIP_POINTER_FRAME_MESSAGES,
-                *util::GET_POINTER_DEVICE_RECTS,
-            ) {
-                let pointer_id = super::loword(wparam as u32) as u32;
+            let pointer_id = super::loword(wparam as u32) as u32;
+
+            if let Some(pen_infos) = unsafe { pen_pointer_history(pointer_id) } {
+                // The history is in reverse chronological order, the most recent frame first.
+                for pen_info in pen_infos.iter().rev() {
+                    let phase = tablet_tool::windows::phase(pen_info.pointerInfo.pointerFlags);
+                    unsafe { send_tablet_tool(userdata, window, phase, pen_info) };
+                }
+                // `DefWindowProc` turns the pen's pointer messages into the mouse messages behind
+                // `CursorMoved` and `MouseInput`, which arrive after the samples above.
+                result = ProcResult::DefWindowProc(wparam);
+                return;
+            }
+
+            if let (Some(GetPointerFrameInfoHistory), Some(SkipPointerFrameMessages)) =
+                (*util::GET_POINTER_FRAME_INFO_HISTORY, *util::SKIP_POINTER_FRAME_MESSAGES)
+            {
                 let mut entries_count = 0u32;
                 let mut pointers_count = 0u32;
                 if unsafe {
@@ -2037,44 +2230,10 @@ unsafe fn public_window_callback_inner(
                 // The information retrieved appears in reverse chronological order, with the most
                 // recent entry in the first row of the returned array
                 for pointer_info in pointer_infos.iter().rev() {
-                    let mut device_rect = mem::MaybeUninit::uninit();
-                    let mut display_rect = mem::MaybeUninit::uninit();
-
-                    if unsafe {
-                        GetPointerDeviceRects(
-                            pointer_info.sourceDevice,
-                            device_rect.as_mut_ptr(),
-                            display_rect.as_mut_ptr(),
-                        )
-                    } == false.into()
-                    {
+                    let Some(location) = (unsafe { pointer_client_position(window, pointer_info) })
+                    else {
                         continue;
-                    }
-
-                    let device_rect = unsafe { device_rect.assume_init() };
-                    let display_rect = unsafe { display_rect.assume_init() };
-
-                    // For the most precise himetric to pixel conversion we calculate the ratio
-                    // between the resolution of the display device (pixel) and
-                    // the touch device (himetric).
-                    let himetric_to_pixel_ratio_x = (display_rect.right - display_rect.left) as f64
-                        / (device_rect.right - device_rect.left) as f64;
-                    let himetric_to_pixel_ratio_y = (display_rect.bottom - display_rect.top) as f64
-                        / (device_rect.bottom - device_rect.top) as f64;
-
-                    // ptHimetricLocation's origin is 0,0 even on multi-monitor setups.
-                    // On multi-monitor setups we need to translate the himetric location to the
-                    // rect of the display device it's attached to.
-                    let x = display_rect.left as f64
-                        + pointer_info.ptHimetricLocation.x as f64 * himetric_to_pixel_ratio_x;
-                    let y = display_rect.top as f64
-                        + pointer_info.ptHimetricLocation.y as f64 * himetric_to_pixel_ratio_y;
-
-                    let mut location = POINT { x: x.floor() as i32, y: y.floor() as i32 };
-
-                    if unsafe { ScreenToClient(window, &mut location) } == false.into() {
-                        continue;
-                    }
+                    };
 
                     let force = match pointer_info.pointerType {
                         PT_TOUCH => {
@@ -2093,25 +2252,9 @@ unsafe fn public_window_callback_inner(
                                 }
                             })
                         },
-                        PT_PEN => {
-                            let mut pen_info = mem::MaybeUninit::uninit();
-                            util::GET_POINTER_PEN_INFO.and_then(|GetPointerPenInfo| {
-                                match unsafe {
-                                    GetPointerPenInfo(pointer_info.pointerId, pen_info.as_mut_ptr())
-                                } {
-                                    0 => None,
-                                    _ => normalize_pointer_pressure(unsafe {
-                                        pen_info.assume_init().pressure
-                                    }),
-                                }
-                            })
-                        },
                         _ => None,
                     };
 
-                    let x = location.x as f64 + x.fract();
-                    let y = location.y as f64 + y.fract();
-                    let location = PhysicalPosition::new(x, y);
                     userdata.send_event(Event::WindowEvent {
                         window_id: RootWindowId(WindowId(window)),
                         event: WindowEvent::Touch(Touch {
