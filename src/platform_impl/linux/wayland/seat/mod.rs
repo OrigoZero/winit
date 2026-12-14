@@ -12,6 +12,7 @@ use sctk::reexports::client::protocol::wl_touch::WlTouch;
 use sctk::reexports::client::{Connection, Proxy, QueueHandle};
 use sctk::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use sctk::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSeatV2;
 
 use sctk::seat::pointer::{ThemeSpec, ThemedPointer};
 use sctk::seat::{Capability as SeatCapability, SeatHandler, SeatState};
@@ -52,6 +53,9 @@ pub struct WinitSeatState {
     /// The data device file drags arrive through.
     data_device: Option<DataDevice>,
 
+    /// The tablet seat pens and other tablet tools arrive through.
+    tablet_seat: Option<ZwpTabletSeatV2>,
+
     /// The relative pointer bound on the seat.
     relative_pointer: Option<ZwpRelativePointerV1>,
 
@@ -90,6 +94,13 @@ impl SeatHandler for WinitState {
                 return;
             },
         };
+
+        if seat_state.tablet_seat.is_none() {
+            seat_state.tablet_seat = self
+                .tablet_manager
+                .as_ref()
+                .map(|manager| manager.get_tablet_seat(&seat, queue_handle));
+        }
 
         if seat_state.data_device.is_none() {
             seat_state.data_device = self
@@ -227,7 +238,11 @@ impl SeatHandler for WinitState {
         _queue_handle: &QueueHandle<Self>,
         seat: WlSeat,
     ) {
-        let _ = self.seats.remove(&seat.id());
+        if let Some(tablet_seat) =
+            self.seats.remove(&seat.id()).and_then(|seat_state| seat_state.tablet_seat)
+        {
+            tablet_seat.destroy();
+        }
         self.on_keyboard_destroy(&seat.id());
     }
 }
