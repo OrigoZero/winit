@@ -3,13 +3,13 @@
 //! Each backend reads its platform's raw values (flags, valuators, axes) and hands them here as
 //! plain numbers, so the conversions are tested on every host.
 
-#[cfg(any(x11_platform, wayland_platform, test))]
+#[cfg(any(x11_platform, wayland_platform, macos_platform, test))]
 use crate::event::Force;
 #[cfg(test)]
 use crate::event::{TabletToolButton, TabletToolTilt};
 
 /// Converts a tilt in degrees to [`TabletToolTilt`]'s whole degrees in the range of -90 to 90.
-#[cfg(any(x11_platform, wayland_platform, test))]
+#[cfg(any(x11_platform, wayland_platform, macos_platform, test))]
 pub(crate) fn tilt_degrees(degrees: f64) -> i8 {
     if degrees.is_nan() {
         return 0;
@@ -21,7 +21,7 @@ pub(crate) fn tilt_degrees(degrees: f64) -> i8 {
 /// to 359.
 ///
 /// [`TabletToolData::twist`]: crate::event::TabletToolData::twist
-#[cfg(any(windows_platform, wayland_platform, test))]
+#[cfg(any(windows_platform, wayland_platform, macos_platform, test))]
 pub(crate) fn twist_degrees(degrees: f64) -> u16 {
     if !degrees.is_finite() {
         return 0;
@@ -30,7 +30,7 @@ pub(crate) fn twist_degrees(degrees: f64) -> u16 {
 }
 
 /// A pressure already normalized to 0..1 by the platform, clamped to that range.
-#[cfg(any(x11_platform, wayland_platform, test))]
+#[cfg(any(x11_platform, wayland_platform, macos_platform, test))]
 pub(crate) fn normalized_force(pressure: f64) -> Force {
     Force::Normalized(if pressure.is_nan() { 0.0 } else { pressure.clamp(0.0, 1.0) })
 }

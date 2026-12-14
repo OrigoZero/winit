@@ -434,7 +434,9 @@ pub enum WindowEvent {
     ///   [`CursorMoved`], [`MouseInput`] and [`CursorLeft`] events for the tool itself, leaving
     ///   out [`CursorEntered`] and [`CursorLeft`] while the seat's pointer is over the window.
     ///   The tool shows the window's cursor icon, a custom cursor showing as the default icon.
-    /// - **macOS / Android / iOS / Web / Orbital:** Unsupported.
+    /// - **macOS:** Read from mouse events whose subtype is a tablet point, from tablet point
+    ///   events, and from tablet proximity events.
+    /// - **Android / iOS / Web / Orbital:** Unsupported.
     ///
     /// [`CursorMoved`]: Self::CursorMoved
     /// [`CursorEntered`]: Self::CursorEntered
