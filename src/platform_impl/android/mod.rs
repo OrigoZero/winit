@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
+use android_activity::input::{
+    Axis, ButtonState, InputEvent, KeyAction, Keycode, MotionAction, MotionEvent, ToolType,
+};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -16,10 +18,13 @@ use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error;
 use crate::error::EventLoopError;
-use crate::event::{self, Force, InnerSizeWriter, StartCause};
+use crate::event::{
+    self, Force, InnerSizeWriter, StartCause, TabletToolButton, TabletToolButtons, TabletToolData,
+    TabletToolKind, TabletToolPhase,
+};
 use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
 use crate::platform::pump_events::PumpStatus;
-use crate::platform_impl::Fullscreen;
+use crate::platform_impl::{tablet_tool, Fullscreen};
 use crate::window::{
     self, CursorGrabMode, CustomCursor, CustomCursorSource, ImePurpose, ResizeDirection, Theme,
     WindowButtons, WindowLevel,
@@ -31,6 +36,81 @@ pub(crate) use crate::cursor::{
     NoCustomCursor as PlatformCustomCursor, NoCustomCursor as PlatformCustomCursorSource,
 };
 pub(crate) use crate::icon::NoIcon as PlatformIcon;
+
+/// The `WindowEvent::TabletTool`s of the stylus and eraser pointers of a motion event, each
+/// historical sample of a move included, oldest first.
+fn stylus_events(
+    motion_event: &MotionEvent<'_>,
+    device_id: event::DeviceId,
+) -> Vec<event::WindowEvent> {
+    let (phase, action_pointer_only) = match motion_event.action() {
+        MotionAction::Down | MotionAction::PointerDown => (TabletToolPhase::Down, true),
+        MotionAction::Up | MotionAction::PointerUp => (TabletToolPhase::Up, true),
+        MotionAction::Move | MotionAction::HoverMove => (TabletToolPhase::Moved, false),
+        MotionAction::ButtonPress | MotionAction::ButtonRelease => (TabletToolPhase::Moved, true),
+        MotionAction::HoverEnter => (TabletToolPhase::Entered, false),
+        MotionAction::HoverExit => (TabletToolPhase::Left, false),
+        MotionAction::Cancel => (TabletToolPhase::Cancelled, false),
+        _ => return Vec::new(),
+    };
+    let in_contact = |pointer: &android_activity::input::Pointer<'_>| match motion_event.action() {
+        MotionAction::Down | MotionAction::PointerDown | MotionAction::Move => true,
+        // A barrel button changes in contact as well as hovering.
+        MotionAction::ButtonPress | MotionAction::ButtonRelease => pointer.pressure() > 0.0,
+        _ => false,
+    };
+    let action_index = motion_event.pointer_index();
+    let buttons = stylus_buttons(motion_event.button_state());
+
+    let mut events = Vec::new();
+    for pointer in motion_event.pointers() {
+        if action_pointer_only && pointer.pointer_index() != action_index {
+            continue;
+        }
+        let kind = match pointer.tool_type() {
+            ToolType::Stylus => TabletToolKind::Pen,
+            ToolType::Eraser => TabletToolKind::Eraser,
+            _ => continue,
+        };
+        let buttons = buttons.with(TabletToolButton::Contact, in_contact(&pointer));
+        let sample = |phase, position, axis: &dyn Fn(Axis) -> f32| event::WindowEvent::TabletTool {
+            device_id,
+            phase,
+            position,
+            kind,
+            data: stylus_data(axis, buttons),
+        };
+
+        if phase == TabletToolPhase::Moved {
+            for historical in pointer.history() {
+                let position = PhysicalPosition::new(historical.x() as f64, historical.y() as f64);
+                events.push(sample(phase, position, &|axis| historical.axis_value(axis)));
+            }
+        }
+        let position = PhysicalPosition::new(pointer.x() as f64, pointer.y() as f64);
+        events.push(sample(phase, position, &|axis| pointer.axis_value(axis)));
+    }
+    events
+}
+
+/// The barrel buttons count as the mouse buttons Android reports them as too.
+fn stylus_buttons(state: ButtonState) -> TabletToolButtons {
+    TabletToolButtons::empty()
+        .with(TabletToolButton::Barrel, state.stylus_primary() || state.secondary())
+        .with(TabletToolButton::Other(1), state.stylus_secondary() || state.teriary())
+}
+
+fn stylus_data(axis: &dyn Fn(Axis) -> f32, buttons: TabletToolButtons) -> TabletToolData {
+    let tilt = axis(Axis::Tilt);
+    let orientation = axis(Axis::Orientation);
+    TabletToolData {
+        force: Some(tablet_tool::normalized_force(axis(Axis::Pressure) as f64)),
+        tilt: Some(tablet_tool::android::tilt(tilt, orientation)),
+        angle: Some(tablet_tool::android::angle(tilt, orientation)),
+        buttons,
+        ..Default::default()
+    }
+}
 
 static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 
@@ -376,6 +456,11 @@ impl<T: 'static> EventLoop<T> {
             InputEvent::MotionEvent(motion_event) => {
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
+
+                // A stylus's samples arrive ahead of the touches the same pointers make.
+                for event in stylus_events(motion_event, device_id) {
+                    callback(event::Event::WindowEvent { window_id, event }, self.window_target());
+                }
 
                 let phase = match motion_event.action() {
                     MotionAction::Down | MotionAction::PointerDown => {

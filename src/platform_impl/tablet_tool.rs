@@ -3,13 +3,13 @@
 //! Each backend reads its platform's raw values (flags, valuators, axes) and hands them here as
 //! plain numbers, so the conversions are tested on every host.
 
-#[cfg(any(x11_platform, wayland_platform, macos_platform, test))]
+#[cfg(any(x11_platform, wayland_platform, macos_platform, android_platform, test))]
 use crate::event::Force;
 #[cfg(test)]
 use crate::event::{TabletToolButton, TabletToolTilt};
 
 /// Converts a tilt in degrees to [`TabletToolTilt`]'s whole degrees in the range of -90 to 90.
-#[cfg(any(x11_platform, wayland_platform, macos_platform, test))]
+#[cfg(any(x11_platform, wayland_platform, macos_platform, android_platform, test))]
 pub(crate) fn tilt_degrees(degrees: f64) -> i8 {
     if degrees.is_nan() {
         return 0;
@@ -30,7 +30,7 @@ pub(crate) fn twist_degrees(degrees: f64) -> u16 {
 }
 
 /// A pressure already normalized to 0..1 by the platform, clamped to that range.
-#[cfg(any(x11_platform, wayland_platform, macos_platform, test))]
+#[cfg(any(x11_platform, wayland_platform, macos_platform, android_platform, test))]
 pub(crate) fn normalized_force(pressure: f64) -> Force {
     Force::Normalized(if pressure.is_nan() { 0.0 } else { pressure.clamp(0.0, 1.0) })
 }
@@ -223,6 +223,43 @@ pub(crate) mod wayland {
     }
 }
 
+/// Android `MotionEvent` stylus decoding.
+///
+/// `AXIS_TILT` is the tool's angle away from perpendicular in radians, 0 to π/2.
+/// `AXIS_ORIENTATION` is the direction the tool points in, in radians clockwise from pointing up
+/// the screen, -π to π. The tool points with its tip, so its body leans the opposite way: a tool
+/// pointing up the screen leans towards the user.
+#[cfg(any(android_platform, test))]
+pub(crate) mod android {
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    use crate::event::{TabletToolAngle, TabletToolTilt};
+
+    /// The tool's altitude and azimuth.
+    pub(crate) fn angle(tilt: f32, orientation: f32) -> TabletToolAngle {
+        let tilt = f64::from(tilt).clamp(0.0, FRAC_PI_2);
+        if tilt == 0.0 {
+            return TabletToolAngle::default();
+        }
+        let azimuth = (f64::from(orientation) + FRAC_PI_2).rem_euclid(2.0 * PI);
+        TabletToolAngle { altitude: FRAC_PI_2 - tilt, azimuth }
+    }
+
+    /// The tool's plane angles.
+    pub(crate) fn tilt(tilt: f32, orientation: f32) -> TabletToolTilt {
+        let tilt = f64::from(tilt).clamp(0.0, FRAC_PI_2);
+        let orientation = f64::from(orientation);
+        let (r, z) = (tilt.sin(), tilt.cos());
+        // The lean of the body on the surface: x to the right, y towards the user.
+        let x = -orientation.sin() * r;
+        let y = orientation.cos() * r;
+        TabletToolTilt {
+            x: super::tilt_degrees(x.atan2(z).to_degrees()),
+            y: super::tilt_degrees(y.atan2(z).to_degrees()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +388,48 @@ mod tests {
         assert_eq!(button(0x14c), TabletToolButton::Barrel);
         assert_eq!(button(0x149), TabletToolButton::Other(5));
         assert_eq!(button(0x110), TabletToolButton::Other(0x110));
+    }
+
+    #[test]
+    fn android_axes() {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+        use super::android::*;
+
+        let tilt_pair = |tilt: TabletToolTilt| (tilt.x, tilt.y);
+        // The axes are f32: compare to their precision, and angles across the turn.
+        let close = |a: f64, b: f64| {
+            let d = (a - b).rem_euclid(2.0 * PI);
+            d.min(2.0 * PI - d) < 1e-6
+        };
+
+        // Perpendicular.
+        assert_eq!(angle(0.0, 1.0), crate::event::TabletToolAngle::default());
+        assert_eq!(tilt_pair(tilt(0.0, 1.0)), (0, 0));
+
+        // Pointing right: leaning 45 degrees to the left.
+        let a = angle(FRAC_PI_4 as f32, FRAC_PI_2 as f32);
+        assert!(close(a.altitude, FRAC_PI_4) && close(a.azimuth, PI), "{a:?}");
+        assert_eq!(tilt_pair(tilt(FRAC_PI_4 as f32, FRAC_PI_2 as f32)), (-45, 0));
+
+        // Pointing up the screen: leaning 45 degrees towards the user.
+        let a = angle(FRAC_PI_4 as f32, 0.0);
+        assert!(close(a.altitude, FRAC_PI_4) && close(a.azimuth, FRAC_PI_2), "{a:?}");
+        assert_eq!(tilt_pair(tilt(FRAC_PI_4 as f32, 0.0)), (0, 45));
+
+        // Pointing down the screen: leaning 30 degrees away from the user.
+        let a = angle((PI / 6.0) as f32, PI as f32);
+        assert!(close(a.azimuth, 3.0 * FRAC_PI_2), "{a:?}");
+        assert_eq!(tilt_pair(tilt((PI / 6.0) as f32, PI as f32)), (0, -30));
+
+        // Pointing left: leaning to the right.
+        let a = angle(FRAC_PI_4 as f32, -FRAC_PI_2 as f32);
+        assert!(close(a.azimuth, 0.0), "{a:?}");
+        assert_eq!(tilt_pair(tilt(FRAC_PI_4 as f32, -FRAC_PI_2 as f32)), (45, 0));
+
+        // The derived plane angles agree with the angle's own conversion.
+        for (t, o) in [(0.3f32, 0.7f32), (1.0, -2.5), (0.6, 3.0), (1.2, -0.4)] {
+            assert_eq!(angle(t, o).tilt(), tilt(t, o), "tilt {t} orientation {o}");
+        }
     }
 }
