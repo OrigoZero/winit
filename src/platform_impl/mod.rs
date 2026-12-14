@@ -16,6 +16,8 @@ mod web;
 #[cfg(windows_platform)]
 mod windows;
 
+mod tablet_tool;
+
 #[cfg(android_platform)]
 use android as platform;
 #[cfg(ios_platform)]

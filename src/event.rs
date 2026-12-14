@@ -422,7 +422,10 @@ pub enum WindowEvent {
     ///
     /// ## Platform-specific
     ///
-    /// - **Windows / X11 / Wayland / macOS / Android / iOS / Web / Orbital:** Unsupported.
+    /// - **Windows:** Read from `WM_POINTER*` messages of pointers of type `PT_PEN`, with every
+    ///   frame of the pointer's history. Pen pointer messages are passed on to `DefWindowProc`,
+    ///   which turns them into the mouse messages behind [`CursorMoved`] and [`MouseInput`].
+    /// - **X11 / Wayland / macOS / Android / iOS / Web / Orbital:** Unsupported.
     ///
     /// [`CursorMoved`]: Self::CursorMoved
     /// [`CursorEntered`]: Self::CursorEntered
