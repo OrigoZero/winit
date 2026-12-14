@@ -467,6 +467,15 @@ impl ApplicationHandler<UserEvent> for Application {
             WindowEvent::DoubleTapGesture { .. } => {
                 info!("Smart zoom");
             },
+            WindowEvent::TabletTool { phase, position, kind, data, .. } => {
+                info!(
+                    "Tablet tool {kind:?} {phase:?} at {position:?}: pressure {:?}, tilt {:?}, \
+                     buttons {:?}",
+                    data.pressure(),
+                    data.tilt(),
+                    data.buttons.iter().collect::<Vec<_>>(),
+                );
+            },
             WindowEvent::TouchpadPressure { .. }
             | WindowEvent::HoveredFileCancelled
             | WindowEvent::KeyboardInput { .. }
@@ -476,6 +485,10 @@ impl ApplicationHandler<UserEvent> for Application {
             | WindowEvent::HoveredFile(_)
             | WindowEvent::Destroyed
             | WindowEvent::Touch(_)
+            | WindowEvent::DragEntered { .. }
+            | WindowEvent::DragMoved { .. }
+            | WindowEvent::DragDropped { .. }
+            | WindowEvent::DragLeft { .. }
             | WindowEvent::Moved(_) => (),
         }
     }
