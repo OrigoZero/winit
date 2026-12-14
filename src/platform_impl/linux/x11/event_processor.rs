@@ -22,7 +22,7 @@ use xkbcommon_dl::xkb_mod_mask_t;
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::event::{
     DeviceEvent, ElementState, Event, Ime, InnerSizeWriter, MouseButton, MouseScrollDelta,
-    RawKeyEvent, Touch, TouchPhase, WindowEvent,
+    RawKeyEvent, TabletToolButton, TabletToolPhase, Touch, TouchPhase, WindowEvent,
 };
 use crate::event_loop::ActiveEventLoop as RootAEL;
 use crate::keyboard::ModifiersState;
@@ -31,6 +31,7 @@ use crate::platform_impl::platform::common::xkb::Context;
 use crate::platform_impl::platform::x11::ime::{ImeEvent, ImeEventReceiver, ImeRequest};
 use crate::platform_impl::platform::x11::ActiveEventLoop;
 use crate::platform_impl::platform::ActiveEventLoop as PlatformActiveEventLoop;
+use crate::platform_impl::tablet_tool;
 use crate::platform_impl::x11::atoms::*;
 use crate::platform_impl::x11::util::cookie::GenericEventCookie;
 use crate::platform_impl::x11::{
@@ -358,8 +359,9 @@ impl EventProcessor {
         let window_target = Self::window_target(&self.target);
         let mut devices = self.devices.borrow_mut();
         if let Some(info) = DeviceInfo::get(&window_target.xconn, device as _) {
+            let atoms = window_target.xconn.atoms();
             for info in info.iter() {
-                devices.insert(DeviceId(info.deviceid as _), Device::new(info));
+                devices.insert(DeviceId(info.deviceid as _), Device::new(info, atoms));
             }
         }
     }
@@ -1095,6 +1097,8 @@ impl EventProcessor {
             return;
         }
 
+        self.xinput2_tablet_tool(event, Some((event.detail as u32, state)), &mut callback);
+
         let event = match event.detail as u32 {
             xlib::Button1 => {
                 WindowEvent::MouseInput { device_id, state, button: MouseButton::Left }
@@ -1140,6 +1144,8 @@ impl EventProcessor {
 
         // Set the timestamp.
         wt.xconn.set_timestamp(event.time as xproto::Timestamp);
+
+        self.xinput2_tablet_tool(event, None, &mut callback);
 
         let device_id = mkdid(event.deviceid as xinput::DeviceId);
         let window = event.event as xproto::Window;
@@ -1210,6 +1216,92 @@ impl EventProcessor {
         }
     }
 
+    /// Emits the tablet tool sample an XInput2 motion or button event of a tablet tool carries,
+    /// ahead of the mouse events made from the same event. `button` is a button event's button
+    /// and state.
+    ///
+    /// XInput2 has no proximity events: a tool enters a window with its first sample there, and
+    /// leaves it when the pointer leaves the window or another device moves the pointer.
+    fn xinput2_tablet_tool<T: 'static, F>(
+        &self,
+        event: &XIDeviceEvent,
+        button: Option<(u32, ElementState)>,
+        callback: &mut F,
+    ) where
+        F: FnMut(&RootAEL, Event<T>),
+    {
+        let window = event.event as xproto::Window;
+        if !self.window_exists(window) {
+            return;
+        }
+        let source = DeviceId(event.sourceid as xinput::DeviceId);
+        let position = PhysicalPosition::new(event.event_x, event.event_y);
+
+        let mut events = Vec::new();
+        {
+            let mut devices = self.devices.borrow_mut();
+            let is_tool = devices.get(&source).is_some_and(|device| device.tablet_tool.is_some());
+
+            if !is_tool {
+                // Another device moving the pointer takes it from the tools.
+                if button.is_none()
+                    && event.sourceid != event.deviceid
+                    && devices.contains_key(&source)
+                {
+                    for (device_id, device) in devices.iter_mut() {
+                        let Some(tool) = device.tablet_tool.as_mut() else { continue };
+                        if let Some(tool_window) = tool.window.take() {
+                            let event = tablet_tool_event(*device_id, tool, TabletToolPhase::Left);
+                            events.push((tool_window, event));
+                        }
+                    }
+                }
+            } else {
+                let tool = devices.get_mut(&source).and_then(|device| device.tablet_tool.as_mut());
+                let tool = tool.expect("the source device is a tablet tool");
+
+                let phase = match button {
+                    Some((detail, state)) => match tablet_tool::x11::button(detail) {
+                        // The scroll buttons a driver sends for a tool are not tool samples.
+                        None => return,
+                        Some(button) => {
+                            let pressed = state == ElementState::Pressed;
+                            tool.buttons.set(button, pressed);
+                            match (button, pressed) {
+                                (TabletToolButton::Contact, true) => TabletToolPhase::Down,
+                                (TabletToolButton::Contact, false) => TabletToolPhase::Up,
+                                _ => TabletToolPhase::Moved,
+                            }
+                        },
+                    },
+                    None => TabletToolPhase::Moved,
+                };
+
+                tool.update_axes(&event.valuators);
+
+                if tool.window != Some(window) {
+                    if let Some(old_window) = tool.window.take() {
+                        events.push((
+                            old_window,
+                            tablet_tool_event(source, tool, TabletToolPhase::Left),
+                        ));
+                    }
+                    tool.window = Some(window);
+                    tool.position = position;
+                    events
+                        .push((window, tablet_tool_event(source, tool, TabletToolPhase::Entered)));
+                }
+
+                tool.position = position;
+                events.push((window, tablet_tool_event(source, tool, phase)));
+            }
+        }
+
+        for (window, event) in events {
+            callback(&self.target, Event::WindowEvent { window_id: mkwid(window), event });
+        }
+    }
+
     fn xinput2_mouse_enter<T: 'static, F>(&self, event: &XIEnterEvent, mut callback: F)
     where
         F: FnMut(&RootAEL, Event<T>),
@@ -1268,6 +1360,20 @@ impl EventProcessor {
         // Leave, FocusIn, and FocusOut can be received by a window that's already
         // been destroyed, which the user presumably doesn't want to deal with.
         if self.window_exists(window) {
+            // The tools over the window leave it with the pointer; a tool in contact stays
+            // through the grab its press holds.
+            let mut left = Vec::new();
+            for (device_id, device) in self.devices.borrow_mut().iter_mut() {
+                let Some(tool) = device.tablet_tool.as_mut() else { continue };
+                if tool.window == Some(window) && !tool.data().in_contact() {
+                    tool.window = None;
+                    left.push(tablet_tool_event(*device_id, tool, TabletToolPhase::Left));
+                }
+            }
+            for event in left {
+                callback(&self.target, Event::WindowEvent { window_id: mkwid(window), event });
+            }
+
             let event = Event::WindowEvent {
                 window_id: mkwid(window),
                 event: WindowEvent::CursorLeft {
@@ -1890,6 +1996,21 @@ impl EventProcessor {
 
     fn window_exists(&self, window_id: xproto::Window) -> bool {
         self.with_window(window_id, |_| ()).is_some()
+    }
+}
+
+/// A `WindowEvent::TabletTool` of a tool's current state.
+fn tablet_tool_event(
+    device_id: DeviceId,
+    tool: &super::TabletTool,
+    phase: TabletToolPhase,
+) -> WindowEvent {
+    WindowEvent::TabletTool {
+        device_id: mkdid(device_id.0),
+        phase,
+        position: tool.position,
+        kind: tool.kind,
+        data: tool.data(),
     }
 }
 

@@ -3,13 +3,13 @@
 //! Each backend reads its platform's raw values (flags, valuators, axes) and hands them here as
 //! plain numbers, so the conversions are tested on every host.
 
-#[cfg(test)]
+#[cfg(any(x11_platform, test))]
 use crate::event::Force;
 #[cfg(test)]
 use crate::event::{TabletToolButton, TabletToolTilt};
 
 /// Converts a tilt in degrees to [`TabletToolTilt`]'s whole degrees in the range of -90 to 90.
-#[cfg(test)]
+#[cfg(any(x11_platform, test))]
 pub(crate) fn tilt_degrees(degrees: f64) -> i8 {
     if degrees.is_nan() {
         return 0;
@@ -30,7 +30,7 @@ pub(crate) fn twist_degrees(degrees: f64) -> u16 {
 }
 
 /// A pressure already normalized to 0..1 by the platform, clamped to that range.
-#[cfg(test)]
+#[cfg(any(x11_platform, test))]
 pub(crate) fn normalized_force(pressure: f64) -> Force {
     Force::Normalized(if pressure.is_nan() { 0.0 } else { pressure.clamp(0.0, 1.0) })
 }
@@ -128,6 +128,68 @@ pub(crate) mod windows {
     }
 }
 
+/// X11 XInput2 valuator decoding.
+#[cfg(any(x11_platform, test))]
+pub(crate) mod x11 {
+    use crate::event::{Force, TabletToolButton, TabletToolKind};
+
+    /// The range an XInput2 valuator states for itself.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) struct ValuatorRange {
+        pub min: f64,
+        pub max: f64,
+    }
+
+    /// The pressure valuator's value as a [`Force::Normalized`].
+    pub(crate) fn pressure(value: f64, range: ValuatorRange) -> Force {
+        let span = range.max - range.min;
+        let pressure = if span > 0.0 { (value - range.min) / span } else { 0.0 };
+        super::normalized_force(pressure)
+    }
+
+    /// A tilt valuator's value in degrees.
+    ///
+    /// The Wacom and libinput drivers report tilt in degrees in a range within -90 to 90 (-64 to
+    /// 63, -64 to 64), so such a range is read as degrees. Any other range is mapped linearly onto
+    /// -90 to 90.
+    pub(crate) fn tilt(value: f64, range: ValuatorRange) -> i8 {
+        if range.min < 0.0 && range.min >= -90.0 && range.max <= 90.0 {
+            return super::tilt_degrees(value);
+        }
+        let span = range.max - range.min;
+        if span <= 0.0 {
+            return 0;
+        }
+        super::tilt_degrees((value - range.min) / span * 180.0 - 90.0)
+    }
+
+    /// The tool button an X11 button number stands for. The scroll buttons 4 to 7 stand for none.
+    ///
+    /// The drivers send the tip as button 1 and the barrel buttons as 2 (lower) and 3 (upper),
+    /// which the X server reads as a middle and a right click.
+    pub(crate) fn button(detail: u32) -> Option<TabletToolButton> {
+        match detail {
+            1 => Some(TabletToolButton::Contact),
+            2 => Some(TabletToolButton::Other(1)),
+            3 => Some(TabletToolButton::Barrel),
+            4..=7 => None,
+            8 => Some(TabletToolButton::Other(3)),
+            9 => Some(TabletToolButton::Other(4)),
+            other => Some(TabletToolButton::Other(other.min(u16::MAX as u32) as u16)),
+        }
+    }
+
+    /// The kind of tool an XInput2 slave device stands for, by its name: the Wacom driver names
+    /// the eraser device `"... eraser"` and the libinput driver `"... Eraser (...)"`.
+    pub(crate) fn kind(device_name: &str) -> TabletToolKind {
+        if device_name.to_ascii_lowercase().contains("eraser") {
+            TabletToolKind::Eraser
+        } else {
+            TabletToolKind::Pen
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +263,44 @@ mod tests {
         assert_eq!(kind(PEN_FLAG_INVERTED), TabletToolKind::Eraser);
         assert_eq!(kind(PEN_FLAG_ERASER), TabletToolKind::Eraser);
         assert_eq!(kind(PEN_FLAG_BARREL), TabletToolKind::Pen);
+    }
+
+    #[test]
+    fn x11_valuators() {
+        use super::x11::*;
+
+        let pressure_range = ValuatorRange { min: 0.0, max: 65535.0 };
+        assert_eq!(pressure(0.0, pressure_range), Force::Normalized(0.0));
+        assert_eq!(pressure(65535.0, pressure_range), Force::Normalized(1.0));
+        assert_eq!(pressure(70000.0, pressure_range), Force::Normalized(1.0));
+        let Force::Normalized(half) = pressure(32767.5, pressure_range) else { unreachable!() };
+        assert!((half - 0.5).abs() < 1e-9);
+        assert_eq!(pressure(10.0, ValuatorRange { min: 5.0, max: 5.0 }), Force::Normalized(0.0));
+
+        // The Wacom driver's range, in degrees.
+        let wacom = ValuatorRange { min: -64.0, max: 63.0 };
+        assert_eq!(tilt(-64.0, wacom), -64);
+        assert_eq!(tilt(20.0, wacom), 20);
+        // The libinput driver's range, in degrees.
+        let libinput = ValuatorRange { min: -64.0, max: 64.0 };
+        assert_eq!(tilt(64.0, libinput), 64);
+        // Any other range maps onto -90..90.
+        let unsigned = ValuatorRange { min: 0.0, max: 127.0 };
+        assert_eq!(tilt(0.0, unsigned), -90);
+        assert_eq!(tilt(127.0, unsigned), 90);
+        assert_eq!(tilt(63.5, unsigned), 0);
+        assert_eq!(tilt(1.0, ValuatorRange { min: 0.0, max: 0.0 }), 0);
+
+        assert_eq!(button(1), Some(TabletToolButton::Contact));
+        assert_eq!(button(2), Some(TabletToolButton::Other(1)));
+        assert_eq!(button(3), Some(TabletToolButton::Barrel));
+        assert_eq!(button(4), None);
+        assert_eq!(button(7), None);
+        assert_eq!(button(8), Some(TabletToolButton::Other(3)));
+        assert_eq!(button(12), Some(TabletToolButton::Other(12)));
+
+        assert_eq!(kind("Wacom Intuos Pro M Pen stylus"), TabletToolKind::Pen);
+        assert_eq!(kind("Wacom Intuos Pro M Pen eraser"), TabletToolKind::Eraser);
+        assert_eq!(kind("Wacom One Pen Eraser (0x80d0c0f1)"), TabletToolKind::Eraser);
     }
 }

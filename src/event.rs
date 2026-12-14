@@ -425,7 +425,11 @@ pub enum WindowEvent {
     /// - **Windows:** Read from `WM_POINTER*` messages of pointers of type `PT_PEN`, with every
     ///   frame of the pointer's history. Pen pointer messages are passed on to `DefWindowProc`,
     ///   which turns them into the mouse messages behind [`CursorMoved`] and [`MouseInput`].
-    /// - **X11 / Wayland / macOS / Android / iOS / Web / Orbital:** Unsupported.
+    /// - **X11:** Read from the XInput2 motion and button events of devices whose valuators
+    ///   carry pressure or tilt. XInput2 reports no proximity: [`Entered`] arrives with the first
+    ///   sample of a tool over the window, and [`Left`] when the pointer leaves the window or a
+    ///   device other than the tool moves it.
+    /// - **Wayland / macOS / Android / iOS / Web / Orbital:** Unsupported.
     ///
     /// [`CursorMoved`]: Self::CursorMoved
     /// [`CursorEntered`]: Self::CursorEntered
